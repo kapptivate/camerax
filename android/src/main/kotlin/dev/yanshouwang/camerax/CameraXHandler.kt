@@ -266,6 +266,8 @@ class CameraXHandler(private val activity: Activity, private val textureRegistry
         selector: CameraSelector,
         useCase: UseCase
     ): Preview {
+        // A camera runs again: the next stop has something to release.
+        alreadyStopped = false
         this.cameraProvider = cameraProvider
         textureEntry = textureRegistry.createSurfaceTexture()
 

@@ -102,6 +102,11 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
 
     // return object with torch and flash capabilities
     public func flashTorchCapabilities(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+        // The camera was stopped, or never started (access refused).
+        guard let captureDevice = captureDevice else {
+            result(["hasTorch": false, "hasFlash": false, "isTorchAvailable": false, "isFlashAvailable": false])
+            return
+        }
         let torch = captureDevice.hasTorch
         let flash = captureDevice.hasFlash
 
@@ -129,6 +134,8 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
     }
 
     public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        // A last frame may come after the camera was stopped.
+        guard let textureId = textureId else { return }
         latestBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
         registry.textureFrameAvailable(textureId)
 
@@ -172,7 +179,7 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
 //            if let photoRotation = args[CAMERA_ROTATION] as? Int {
 //                self.photoRotation = mapPhotoOrientation(photoRotation)
 //            }
-            setupDevice(position, result)
+            guard setupDevice(position, result) else { return }
 
             switch (type) {
             case .barcode:
@@ -226,8 +233,10 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
             }
         }
         captureSession.commitConfiguration()
+        // The camera may be stopped before this runs.
+        let session = captureSession
         DispatchQueue.global(qos: .background).async {
-            self.captureSession.startRunning()
+            session?.startRunning()
         }
     }
 
@@ -263,8 +272,10 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
                     }
                 }
                 captureSession.commitConfiguration()
+                // The camera may be stopped before this runs.
+                let session = captureSession
                 DispatchQueue.global(qos: .background).async {
-                    self.captureSession.startRunning()
+                    session?.startRunning()
                 }
             } catch {
                 error.throwNative(result)
@@ -284,7 +295,8 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
         }
     }
 
-    private func setupDevice(_ position: AVCaptureDevice.Position, _ result: FlutterResult) {
+    /// Whether the device has a camera on this side; answers the error if not.
+    private func setupDevice(_ position: AVCaptureDevice.Position, _ result: FlutterResult) -> Bool {
         if #available(iOS 10.0, *) {
             captureDevice = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera], mediaType: .video, position: position).devices.first
         } else {
@@ -292,14 +304,23 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
         }
         if captureDevice == nil {
             result(FlutterError(code: "Capture device unavailable", message: "Unable to initialize a capture device", details: nil))
+            return false
         }
         captureDevice.addObserver(self, forKeyPath: #keyPath(AVCaptureDevice.torchMode), options: .new, context: nil)
         captureDevice.addObserver(self, forKeyPath: #keyPath(AVCaptureDevice.isFlashAvailable), options: .new, context: nil)
         captureDevice.addObserver(self, forKeyPath: #keyPath(AVCaptureDevice.isTorchAvailable), options: .new, context: nil)
+        return true
+    }
 
+    private func cameraNotStarted(_ result: FlutterResult) {
+        result(FlutterError(code: "Camera not started", message: "The camera was stopped or never started", details: nil))
     }
 
     func torchNative(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+        guard let captureDevice = captureDevice else {
+            cameraNotStarted(result)
+            return
+        }
         do {
             try captureDevice.lockForConfiguration()
             captureDevice.torchMode = mapTorchMode(call.arguments as! Int)
@@ -325,20 +346,31 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
     }
 
     func stopNative(_ result: FlutterResult) {
-        captureSession.stopRunning()
-        for input in captureSession.inputs {
-            captureSession.removeInput(input)
+        // Nothing to stop when the camera never started (access refused) or was
+        // already stopped: each of these may be nil.
+        if let captureSession = captureSession {
+            captureSession.stopRunning()
+            for input in captureSession.inputs {
+                captureSession.removeInput(input)
+            }
+            for output in captureSession.outputs {
+                captureSession.removeOutput(output)
+            }
         }
-        for output in captureSession.outputs {
-            captureSession.removeOutput(output)
+        if let captureDevice = captureDevice {
+            captureDevice.removeObserver(self, forKeyPath: #keyPath(AVCaptureDevice.torchMode))
+            captureDevice.removeObserver(self, forKeyPath: #keyPath(AVCaptureDevice.isFlashAvailable))
+            captureDevice.removeObserver(self, forKeyPath: #keyPath(AVCaptureDevice.isTorchAvailable))
         }
-        captureDevice.removeObserver(self, forKeyPath: #keyPath(AVCaptureDevice.torchMode))
-        registry.unregisterTexture(textureId)
+        if let textureId = textureId {
+            registry.unregisterTexture(textureId)
+        }
 
         analyzeMode = 0
         latestBuffer = nil
         captureSession = nil
         captureDevice = nil
+        photoOutput = nil
         textureId = nil
 
         result(nil)
@@ -394,6 +426,10 @@ public class CameraXPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, Flutt
     }
 
     private func captureNative(_ result: @escaping FlutterResult) {
+        guard let captureDevice = captureDevice, let photoOutput = photoOutput else {
+            cameraNotStarted(result)
+            return
+        }
         let settings = AVCapturePhotoSettings()
 
         if (captureDevice.isFlashAvailable) {
